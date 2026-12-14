@@ -11,6 +11,7 @@ py app.py
 ```
 
 The interface uses Python's built-in Tkinter library.
+It also shows a live preview of the simulated trace before saving the SOR file.
 
 ## Build a Windows executable
 

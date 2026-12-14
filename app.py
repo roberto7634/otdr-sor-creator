@@ -184,8 +184,8 @@ class SorCreator(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("OTDR SOR Creator")
-        self.geometry("760x610")
-        self.minsize(680, 540)
+        self.geometry("760x760")
+        self.minsize(680, 650)
         self._build_ui()
 
     def _build_ui(self):
@@ -212,18 +212,141 @@ class SorCreator(tk.Tk):
             text="Event per baris: posisi_m,loss_dB[,reflectance_dB,komentar]\n"
             "Contoh: 1200,0.15,-45,Sambungan",
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 4))
-        self.events = tk.Text(frame, height=12, wrap="none", font=("Consolas", 10))
+        self.events = tk.Text(frame, height=7, wrap="none", font=("Consolas", 10))
         self.events.grid(row=7, column=0, columnspan=2, sticky="nsew")
-        frame.rowconfigure(7, weight=1)
+        self.events.bind("<KeyRelease>", self._schedule_preview)
+        for entry in (self.length, self.wavelength, self.index, self.attenuation):
+            entry.bind("<KeyRelease>", self._schedule_preview)
+
+        preview_label = ttk.Label(frame, text="Pratinjau trace")
+        preview_label.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 3))
+        self.preview = tk.Canvas(
+            frame,
+            height=170,
+            background="white",
+            highlightthickness=1,
+            highlightbackground="#b8b8b8",
+        )
+        self.preview.grid(row=9, column=0, columnspan=2, sticky="nsew")
+        frame.rowconfigure(9, weight=1)
 
         controls = ttk.Frame(frame)
-        controls.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        controls.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         ttk.Button(controls, text="Simpan file .SOR", command=self.save_file).pack(side="left")
         ttk.Label(
             controls,
             text="File akan ditandai sebagai SIMULATED di metadata.",
             foreground="#555",
         ).pack(side="left", padx=12)
+        self.preview.bind("<Configure>", lambda _event: self.draw_preview())
+        self.after(100, self.draw_preview)
+
+    def _schedule_preview(self, _event=None):
+        if getattr(self, "_preview_job", None) is not None:
+            self.after_cancel(self._preview_job)
+        self._preview_job = self.after(250, self.draw_preview)
+
+    def draw_preview(self):
+        self.preview.delete("all")
+        width = max(300, self.preview.winfo_width())
+        height = max(130, self.preview.winfo_height())
+        left, right, top, bottom = 55, 12, 12, 30
+        plot_width = width - left - right
+        plot_height = height - top - bottom
+
+        try:
+            length_km = float(self.length.get())
+            wavelength_nm = float(self.wavelength.get())
+            refractive_index = float(self.index.get())
+            attenuation = float(self.attenuation.get())
+            if not (0.01 <= length_km <= 200):
+                raise ValueError
+            if not (500 <= wavelength_nm <= 2000):
+                raise ValueError
+            if not (1.0 <= refractive_index <= 2.0):
+                raise ValueError
+            if not (0 <= attenuation <= 5):
+                raise ValueError
+            events = parse_events(
+                self.events.get("1.0", "end"),
+                length_km * 1000,
+            )
+        except (ValueError, tk.TclError):
+            self.preview.create_text(
+                width // 2,
+                height // 2,
+                text="Masukkan parameter yang valid untuk melihat grafik",
+                fill="#777",
+            )
+            return
+
+        step_m = SPEED_OF_LIGHT / (2 * refractive_index) * SAMPLE_SPACING_NS * 1e-9
+        length_m = length_km * 1000
+        point_count = min(math.ceil(length_m / step_m) + 1, 2500)
+        distances = [length_m * index / (point_count - 1) for index in range(point_count)]
+        cumulative_loss = 0.0
+        event_cursor = 0
+        events.sort(key=lambda event: event[0])
+        powers = []
+        for distance in distances:
+            while event_cursor < len(events) and distance >= events[event_cursor][0]:
+                cumulative_loss += events[event_cursor][1]
+                event_cursor += 1
+            power = 60.0 - attenuation * distance / 1000.0 - cumulative_loss
+            powers.append(power)
+
+        for event_index, (position, _loss, reflectance, _comment) in enumerate(events):
+            if reflectance is None:
+                continue
+            peak = min(18.0, max(1.0, 20.0 + reflectance / 2.0))
+            for index in range(point_count):
+                if abs(distances[index] - position) < step_m * 2:
+                    distance_from_event = (distances[index] - position) / step_m
+                    factor = max(0.0, 1.0 - abs(distance_from_event))
+                    powers[index] += peak * factor
+
+        min_power = min(powers)
+        max_power = max(powers)
+        padding = max(1.0, (max_power - min_power) * 0.1)
+        y_min = min_power - padding
+        y_max = max_power + padding
+        if y_max == y_min:
+            y_max = y_min + 1
+
+        for division in range(5):
+            y = top + plot_height * division / 4
+            value = y_max - (y_max - y_min) * division / 4
+            self.preview.create_line(left, y, width - right, y, fill="#d9d9d9")
+            self.preview.create_text(left - 8, y, text=f"{value:.1f}", anchor="e", fill="#555")
+
+        for division in range(6):
+            x = left + plot_width * division / 5
+            km_value = length_km * division / 5
+            self.preview.create_line(x, top, x, height - bottom, fill="#eeeeee")
+            self.preview.create_text(x, height - bottom + 12, text=f"{km_value:.2f}", fill="#555")
+
+        coordinates = []
+        for distance, power in zip(distances, powers):
+            x = left + plot_width * distance / length_m
+            y = top + plot_height * (y_max - power) / (y_max - y_min)
+            coordinates.append((x, y))
+        if len(coordinates) > 1:
+            self.preview.create_line(coordinates, fill="#1f77b4", width=2, smooth=True)
+
+        for position, _loss, reflectance, comment in events:
+            x = left + plot_width * position / length_m
+            self.preview.create_line(x, top, x, height - bottom, fill="#d62728", dash=(3, 2))
+            label = comment if comment else ("Reflective" if reflectance is not None else "Loss")
+            if label:
+                self.preview.create_text(
+                    x + 3,
+                    top + 6,
+                    text=label[:18],
+                    anchor="nw",
+                    fill="#b22222",
+                )
+
+        self.preview.create_text(width // 2, height - 8, text="Jarak (km)", fill="#333")
 
     @staticmethod
     def _entry(parent, row, label, default):
